@@ -1,5 +1,4 @@
-# ميزان — Mizan (Light) · v1.2.0
-
+# Mizan
 A client-side app that splits incentive pools fairly across employees, so the numbers can be audited. It runs as a static site with no backend.
 
 ## Structure
