@@ -1,6 +1,6 @@
 var APP_NAME = 'ميزان';
 var APP_NAME_LATIN = 'Mizan';
-var APP_VERSION = '1.3.0';
+var APP_VERSION = '1.4.0';
 var BRAND_MARK_SVG = Art.mark;
 
 var App = (function () {
@@ -9,6 +9,8 @@ var App = (function () {
   var STATIONS = ['الملف', 'ربط الأعمدة', 'المبالغ', 'التوزيع', 'النتائج', 'التصدير'];
   var SESSION_KEY = 'mizan.session.v1';
   var PAGE_SIZE = 50;
+  var WORKER_ROWS = 1500;
+  var WORKER_CSV_BYTES = 262144;
   var FIELDS = [
     { key: 'name', label: 'الاسم', required: true },
     { key: 'tier', label: 'الفئة', required: true },
@@ -46,6 +48,17 @@ var App = (function () {
   var view = null;
   var excelPromise = null;
   var quotaWarned = false;
+  var quotaRows = Infinity;
+  var computing = false;
+  var exporting = false;
+  var engineWorker = null;
+  var engineBroken = false;
+  var sentPeople = null;
+  var jobId = 0;
+  var jobRunning = false;
+  var jobQueued = false;
+  var searchTexts = new WeakMap();
+  var collator = new Intl.Collator('ar');
 
   function emptyFilters() { return { search: '', dept: '', tier: '', pool: '', special: false, excluded: false }; }
   function emptyMapping() { return { name: '', job: '', dept: '', tier: '', daysWorked: '', penaltyRate: '', pinnedPool: '', excluded: '', overrideValue: '', manualFactor: '' }; }
@@ -81,6 +94,14 @@ var App = (function () {
       return pending;
     };
     return run;
+  }
+
+  function memo(fn) {
+    var cache = new Map();
+    return function (key) {
+      if (!cache.has(key)) cache.set(key, fn(key));
+      return cache.get(key);
+    };
   }
 
   function whenIdle(fn) {
@@ -263,8 +284,10 @@ var App = (function () {
     if (!state) return;
     try {
       if (!state.people.length) { localStorage.removeItem(SESSION_KEY); return; }
+      if (state.people.length >= quotaRows) return;
       localStorage.setItem(SESSION_KEY, JSON.stringify(serializeState()));
     } catch (e) {
+      quotaRows = state.people.length;
       if (!quotaWarned) { quotaWarned = true; showToast('الملف كبير على الحفظ التلقائي — استخدم «حفظ المشروع» للاحتفاظ بعملك'); }
     }
   }
@@ -328,6 +351,7 @@ var App = (function () {
     var m = state.mapping;
     var ix = {};
     Object.keys(m).forEach(function (k) { ix[k] = headerIndex(m[k]); });
+    var tierOf = memo(canonicalTier), poolOf = memo(canonicalPool), flagOf = memo(parseBooleanCell);
     function isPercentText(value) { return /[%٪]/.test(String(value)); }
     var wholePercents = state.rawRows.some(function (row) {
       var value = cell(row, ix.penaltyRate);
@@ -343,13 +367,13 @@ var App = (function () {
         name: String(cell(row, ix.name)).trim(),
         job: String(cell(row, ix.job)).trim(),
         dept: String(cell(row, ix.dept)).trim() || 'غير محدد',
-        tier: canonicalTier(rawTier) || rawTier,
+        tier: tierOf(rawTier) || rawTier,
         rawTier: rawTier,
         overrideValue: ix.overrideValue >= 0 ? parseNumber(cell(row, ix.overrideValue)) : null,
         daysWorked: parseNumber(cell(row, ix.daysWorked)),
         penaltyRate: penalty,
-        pinnedPool: ix.pinnedPool >= 0 ? canonicalPool(cell(row, ix.pinnedPool)) : null,
-        excluded: ix.excluded >= 0 ? parseBooleanCell(cell(row, ix.excluded)) : false,
+        pinnedPool: ix.pinnedPool >= 0 ? poolOf(cell(row, ix.pinnedPool)) : null,
+        excluded: ix.excluded >= 0 ? flagOf(cell(row, ix.excluded)) : false,
         manualFactor: ix.manualFactor >= 0 ? parseNumber(cell(row, ix.manualFactor)) : null
       };
     });
@@ -377,46 +401,6 @@ var App = (function () {
     showToast('تم تحميل 60 موظفًا ببيانات نموذجية');
   }
 
-  function detectDelimiter(text) {
-    var line = text.split(/\r?\n/)[0] || '';
-    var counts = { ',': 0, ';': 0, '\t': 0 };
-    var quoted = false;
-    for (var i = 0; i < line.length; i++) {
-      var ch = line[i];
-      if (ch === '"') quoted = !quoted;
-      else if (!quoted && counts.hasOwnProperty(ch)) counts[ch]++;
-    }
-    return Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a]; })[0] || ',';
-  }
-
-  function parseCsv(text) {
-    text = String(text || '').replace(/^\uFEFF/, '');
-    var delim = detectDelimiter(text);
-    var rows = [], row = [], value = '', quoted = false;
-    for (var i = 0; i < text.length; i++) {
-      var ch = text[i];
-      if (quoted) {
-        if (ch === '"') { if (text[i + 1] === '"') { value += '"'; i++; } else quoted = false; }
-        else value += ch;
-      } else if (ch === '"') quoted = true;
-      else if (ch === delim) { row.push(value); value = ''; }
-      else if (ch === '\n' || ch === '\r') {
-        if (ch === '\r' && text[i + 1] === '\n') i++;
-        row.push(value); rows.push(row); row = []; value = '';
-      } else value += ch;
-    }
-    row.push(value);
-    rows.push(row);
-    return rows;
-  }
-
-  function decodeText(buffer) {
-    var bytes = new Uint8Array(buffer);
-    if (bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le').decode(buffer);
-    try { return new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
-    catch (e) { return new TextDecoder('windows-1256').decode(buffer); }
-  }
-
   function loadExcelEngine() {
     if (window.XLSX) return Promise.resolve();
     if (excelPromise) return excelPromise;
@@ -430,13 +414,32 @@ var App = (function () {
     return excelPromise;
   }
 
-  function readInWorker(buffer) {
+  function runWorker(url, message) {
     return new Promise(function (resolve, reject) {
-      var worker = new Worker('js/xlsx-worker.js');
-      worker.onmessage = function (e) { worker.terminate(); if (e.data.rows) resolve(e.data.rows); else reject(new Error('read')); };
+      var worker = new Worker(url);
+      worker.onmessage = function (e) { worker.terminate(); if (e.data.error) reject(new Error('read')); else resolve(e.data); };
       worker.onerror = function (e) { e.preventDefault(); worker.terminate(); reject(new Error('worker')); };
-      worker.postMessage(buffer);
+      worker.postMessage(message);
     });
+  }
+
+  function loadWorkbookBuilder() {
+    return loadExcelEngine().then(function () {
+      if (window.Workbook) return;
+      return new Promise(function (resolve, reject) {
+        var script = document.createElement('script');
+        script.src = 'js/workbook.js';
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.appendChild(script);
+      });
+    });
+  }
+
+  function readCsv(buffer, large) {
+    function onPage() { return Csv.parse(Csv.decode(buffer)); }
+    if (!large) return onPage();
+    return runWorker('js/engine-worker.js', { csv: buffer }).then(function (data) { return data.rows; }).catch(onPage);
   }
 
   function readOnPage(buffer) {
@@ -449,14 +452,13 @@ var App = (function () {
   function importFile(file) {
     var extension = (file.name.split('.').pop() || '').toLowerCase();
     if (['csv', 'txt', 'xlsx', 'xls', 'xlsm'].indexOf(extension) < 0) { showToast('صيغة غير مدعومة — استخدم Excel أو CSV'); return; }
-    if (extension === 'csv' || extension === 'txt') {
-      file.arrayBuffer().then(function (buffer) { acceptRows(parseCsv(decodeText(buffer)), file.name); }).catch(function () { showToast('تعذر قراءة الملف'); });
-      return;
-    }
-    importing = true;
-    render();
+    var isCsv = extension === 'csv' || extension === 'txt';
+    var large = file.size > WORKER_CSV_BYTES;
+    importing = !isCsv || large;
+    if (importing) render();
     file.arrayBuffer().then(function (buffer) {
-      return readInWorker(buffer).catch(function () { return readOnPage(buffer); });
+      if (isCsv) return readCsv(buffer, large);
+      return runWorker('js/xlsx-worker.js', { file: buffer }).then(function (data) { return data.rows; }).catch(function () { return readOnPage(buffer); });
     }).then(function (rows) {
       importing = false;
       acceptRows(rows, file.name);
@@ -536,9 +538,10 @@ var App = (function () {
     });
     var pinIdx = headerIndex(state.mapping.pinnedPool);
     if (pinIdx >= 0) {
+      var poolOf = memo(canonicalPool);
       state.rawRows.forEach(function (row) {
         var raw = String(cell(row, pinIdx)).trim();
-        if (raw && !canonicalPool(raw)) unknownPins[raw] = (unknownPins[raw] || 0) + 1;
+        if (raw && !poolOf(raw)) unknownPins[raw] = (unknownPins[raw] || 0) + 1;
       });
     }
     var mappedOk = !!state.mapping.name && !!state.mapping.tier;
@@ -560,12 +563,68 @@ var App = (function () {
 
   function recompute() {
     state.__recomputeCount = (state.__recomputeCount || 0) + 1;
-    if (!state.people.length) { state.result = null; return; }
-    state.result = Engine.runPipeline({ people: state.people, tiers: state.tiers, pools: state.pools, periodDays: state.periodDays, options: state.options });
+    jobId++;
+    if (state.people.length < WORKER_ROWS || engineBroken || !window.Worker) { computeOnPage(); return; }
+    computing = true;
+    if (jobRunning) jobQueued = true;
+    else dispatchJob();
+  }
+
+  function computeOnPage() {
+    computing = false;
+    jobQueued = false;
+    state.result = state.people.length ? Engine.runPipeline({ people: state.people, tiers: state.tiers, pools: state.pools, periodDays: state.periodDays, options: state.options }) : null;
+  }
+
+  function changedPeople() {
+    if (!sentPeople || sentPeople.length !== state.people.length) return null;
+    var changes = [];
+    for (var i = 0; i < sentPeople.length; i++) {
+      if (sentPeople[i] === state.people[i]) continue;
+      if (changes.length === 500) return null;
+      changes.push([i, state.people[i]]);
+    }
+    return changes;
+  }
+
+  function dispatchJob() {
+    jobQueued = false;
+    try {
+      if (!engineWorker) {
+        engineWorker = new Worker('js/engine-worker.js');
+        engineWorker.onmessage = onJobDone;
+        engineWorker.onerror = function (e) { e.preventDefault(); dropEngineWorker(); };
+      }
+      var job = { id: jobId, tiers: state.tiers, pools: state.pools, periodDays: state.periodDays, options: state.options };
+      var changes = changedPeople();
+      if (changes) job.changes = changes;
+      else job.people = state.people;
+      engineWorker.postMessage(job);
+      sentPeople = state.people;
+      jobRunning = true;
+    } catch (e) { dropEngineWorker(); }
+  }
+
+  function onJobDone(e) {
+    jobRunning = false;
+    if (e.data.id === jobId) {
+      computing = false;
+      state.result = e.data.result;
+      scheduleRender();
+    } else if (jobQueued) dispatchJob();
+  }
+
+  function dropEngineWorker() {
+    engineBroken = true;
+    jobRunning = false;
+    sentPeople = null;
+    if (engineWorker) engineWorker.terminate();
+    engineWorker = null;
+    if (computing) { computeOnPage(); scheduleRender(); }
   }
 
   function pushHistory() {
-    state.history.push(state.people.map(function (p) { return Object.assign({}, p); }));
+    state.history.push(state.people);
     if (state.history.length > 30) state.history.shift();
   }
 
@@ -960,7 +1019,7 @@ var App = (function () {
     var bar = el('div', 'action-bar');
     var inner = el('div', 'action-bar-inner');
     inner.appendChild(spec.back ? button(spec.back.label, 'btn-ghost', spec.back.fn, { icon: 'arrowBack', id: 'nav-back' }) : el('span'));
-    inner.appendChild(el('div', 'action-bar-status', [el('span', 'action-bar-folio', [arabicDigits(state.screen + 1) + ' · ' + STATIONS[state.screen]]), spec.status || '']));
+    inner.appendChild(el('div', 'action-bar-status', [el('span', 'action-bar-folio', [arabicDigits(state.screen + 1) + ' · ' + STATIONS[state.screen]]), computing ? 'جارٍ الحساب…' : (spec.status || '')]));
     if (spec.next) {
       var n = el('button', 'btn ' + (spec.next.cls || 'btn-accent'), [el('span', null, [spec.next.label]), spec.next.icon === false ? null : iconEl(spec.next.icon || 'arrowNext')]);
       n.type = 'button';
@@ -1314,12 +1373,18 @@ var App = (function () {
     return !!(person.penaltyRate || person.daysWorked != null || person.pinnedPool || person.excluded || person.overrideValue != null || person.manualFactor != null);
   }
 
+  function searchText(person) {
+    var text = searchTexts.get(person);
+    if (text == null) { text = Engine.normalizeArabic(person.name + ' ' + (person.job || '')); searchTexts.set(person, text); }
+    return text;
+  }
+
   function filteredPeople() {
     var f = state.filters;
     var byId = resultIndex();
     var needle = f.search ? Engine.normalizeArabic(f.search) : '';
     return state.people.filter(function (p) {
-      if (needle && Engine.normalizeArabic(p.name + ' ' + (p.job || '')).indexOf(needle) < 0) return false;
+      if (needle && searchText(p).indexOf(needle) < 0) return false;
       if (f.dept && p.dept !== f.dept) return false;
       if (f.tier && p.tier !== f.tier) return false;
       if (f.pool) { var r = byId.get(p.id); if (!r || r.pool !== f.pool) return false; }
@@ -1422,8 +1487,9 @@ var App = (function () {
     inp.value = value;
     inp.placeholder = placeholder;
     inp.setAttribute('aria-label', label);
-    inp.addEventListener('change', function () { onCommit(inp.value); });
-    inp.addEventListener('keydown', function (e) { if (e.key === 'Escape') { inp.value = value; inp.blur(); } });
+    inp.addEventListener('input', function () { inp.setAttribute('data-live', ''); });
+    inp.addEventListener('change', function () { inp.removeAttribute('data-live'); onCommit(inp.value); });
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Escape') { inp.value = value; inp.removeAttribute('data-live'); inp.blur(); } });
     return inp;
   }
 
@@ -1566,7 +1632,7 @@ var App = (function () {
   function buildDashboard() {
     var nodes = [screenHead('الخطوة 5', 'النتائج', 'الأرقام محسوبة على كامل العدد. البحث والفلاتر تغيّر العرض فقط.', state.result && state.result.ok ? Art.curve(state.result.people.map(function (r) { return r.netPiastres; })) : null)];
     if (!state.result || !state.result.ok) {
-      nodes.push(engineErrorNotice() || notice('danger', 'alert', ['لا توجد نتائج بعد']));
+      nodes.push(computing ? notice(null, 'refresh', ['جارٍ الحساب…']) : (engineErrorNotice() || notice('danger', 'alert', ['لا توجد نتائج بعد'])));
       return { nodes: nodes, back: { label: 'التوزيع', fn: function () { goTo(3); } } };
     }
     var res = state.result;
@@ -1600,7 +1666,7 @@ var App = (function () {
       if (sortKey) {
         rows.sort(function (a, b) {
           var av = a[sortKey], bv = b[sortKey];
-          var c = typeof av === 'string' ? String(av).localeCompare(String(bv), 'ar') : (av || 0) - (bv || 0);
+          var c = typeof av === 'string' ? collator.compare(av, bv) : (av || 0) - (bv || 0);
           return sortDir * c || Engine.compareIds(a.id, b.id);
         });
       }
@@ -1718,54 +1784,8 @@ var App = (function () {
   var MONEY_FORMAT = '#,##0.00';
   var RATE_FORMAT = '0.00%';
 
-  function sanitizeSheetName(name, used) {
-    var cleaned = String(name == null ? '' : name).replace(/[\[\]:*?\/\\]/g, ' ').replace(/\s+/g, ' ').trim() || 'ورقة';
-    if (cleaned.length > 31) cleaned = cleaned.slice(0, 31).trim();
-    if (!used) return cleaned;
-    var candidate = cleaned, counter = 2;
-    while (used.indexOf(candidate) >= 0) {
-      var suffix = ' (' + counter + ')';
-      candidate = cleaned.slice(0, 31 - suffix.length).trim() + suffix;
-      counter++;
-    }
-    used.push(candidate);
-    return candidate;
-  }
-
   var DETAIL_FORMATS = { 5: MONEY_FORMAT, 6: RATE_FORMAT, 7: RATE_FORMAT, 8: MONEY_FORMAT, 9: MONEY_FORMAT, 10: MONEY_FORMAT, 11: MONEY_FORMAT, 12: MONEY_FORMAT, 13: MONEY_FORMAT };
   var DETAIL_WIDTHS = [26, 24, 24, 16, 22, 14, 12, 12, 14, 14, 14, 14, 16, 14];
-
-  function applyNumberFormats(ws, formats, headerRows) {
-    if (!ws || !ws['!ref'] || !formats) return;
-    var range = window.XLSX.utils.decode_range(ws['!ref']);
-    var startRow = range.s.r + (headerRows == null ? 1 : headerRows);
-    Object.keys(formats).forEach(function (colKey) {
-      var col = Number(colKey);
-      for (var r = startRow; r <= range.e.r; r++) {
-        var c = ws[window.XLSX.utils.encode_cell({ r: r, c: col })];
-        if (c && c.t === 'n') c.z = formats[colKey];
-      }
-    });
-  }
-
-  function sheetFromAoa(aoa, options) {
-    var opts = options || {};
-    var ws = window.XLSX.utils.aoa_to_sheet(aoa);
-    ws['!cols'] = (opts.widths || (aoa[0] || []).map(function () { return 18; })).map(function (w) { return typeof w === 'number' ? { wch: w } : w; });
-    if (opts.formats) applyNumberFormats(ws, opts.formats, opts.headerRows);
-    if (opts.autofilter && ws['!ref']) {
-      var range = window.XLSX.utils.decode_range(ws['!ref']);
-      var headerRow = range.s.r + (opts.headerRows == null ? 0 : opts.headerRows - 1);
-      ws['!autofilter'] = { ref: window.XLSX.utils.encode_range({ s: { r: headerRow, c: range.s.c }, e: { r: range.e.r, c: range.e.c } }) };
-    }
-    return ws;
-  }
-
-  function appendSheet(wb, used, name, aoa, options) {
-    var ws = sheetFromAoa(aoa, options);
-    window.XLSX.utils.book_append_sheet(wb, ws, sanitizeSheetName(name, used));
-    return ws;
-  }
 
   function executiveRows() {
     var byId = resultIndex();
@@ -1804,33 +1824,35 @@ var App = (function () {
   function reportBaseName() { return sanitizeFilename((state.title || 'تقرير الحوافز') + (state.period ? ' - ' + state.period : '')); }
 
   function exportReport() {
+    if (exporting) return;
+    if (computing) { showToast('انتظر حتى يكتمل الحساب'); return; }
     if (!state.result || !state.result.ok) { showToast('لا يمكن التصدير قبل نجاح الحساب'); return; }
-    if (!window.XLSX && !window.__sheetJsLoadFailed) {
-      loadExcelEngine().then(exportReport, exportReport);
-      return;
-    }
-    var fullRows = detailRows(state.people);
-    if (!window.XLSX) {
-      downloadBlob(csvBlob(fullRows), reportBaseName() + '.csv');
-      showToast('تم تنزيل CSV لأن محرك Excel غير متاح');
-      return;
-    }
-    var wb = window.XLSX.utils.book_new();
-    wb.Workbook = { Views: [{ RTL: true }] };
-    var used = [];
-    var detailOpts = { widths: DETAIL_WIDTHS, formats: DETAIL_FORMATS, autofilter: true, headerRows: 1 };
-    appendSheet(wb, used, 'الملخص التنفيذي', executiveRows(), { widths: [30, 26] });
-    appendSheet(wb, used, 'المنهجية وطريقة الحساب', methodologyRows(), { widths: [24, 26, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16] });
-    appendSheet(wb, used, 'التفصيل الكامل', fullRows, detailOpts);
+    var fullRows = detailRows(state.people), fileName = reportBaseName();
+    var detailOpts = { widths: DETAIL_WIDTHS, formats: DETAIL_FORMATS, autofilter: true };
+    var sheets = [
+      { name: 'الملخص التنفيذي', rows: executiveRows(), options: { widths: [30, 26] } },
+      { name: 'المنهجية وطريقة الحساب', rows: methodologyRows(), options: { widths: [24, 26, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16] } },
+      { name: 'التفصيل الكامل', rows: fullRows, options: detailOpts }
+    ];
     Object.keys(state.pools).forEach(function (name) {
-      appendSheet(wb, used, name, fullRows.filter(function (r, i) { return i === 0 || r[4] === name; }), detailOpts);
+      sheets.push({ name: name, rows: fullRows.filter(function (r, i) { return i === 0 || r[4] === name; }), options: detailOpts });
     });
-    appendSheet(wb, used, 'الحالات الخاصة', detailRows(specialCasePeople()), detailOpts);
-    window.XLSX.writeFile(wb, reportBaseName() + '.xlsx');
-    showToast('تم تنزيل ملف Excel');
+    sheets.push({ name: 'الحالات الخاصة', rows: detailRows(specialCasePeople()), options: detailOpts });
+    exporting = true;
+    showToast('جارٍ تجهيز ملف Excel…');
+    runWorker('js/xlsx-worker.js', { sheets: sheets }).then(function (data) { return data.file; }).catch(function () {
+      return loadWorkbookBuilder().then(function () { return window.Workbook.build(sheets); });
+    }).then(function (file) {
+      downloadBlob(new Blob([file], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName + '.xlsx');
+      showToast('تم تنزيل ملف Excel');
+    }).catch(function () {
+      downloadBlob(csvBlob(fullRows), fileName + '.csv');
+      showToast('تم تنزيل CSV لأن محرك Excel غير متاح');
+    }).then(function () { exporting = false; });
   }
 
   function exportCsv() {
+    if (computing) { showToast('انتظر حتى يكتمل الحساب'); return; }
     if (!state.result || !state.result.ok) return;
     downloadBlob(csvBlob(detailRows(state.people)), reportBaseName() + '.csv');
     showToast('تم تنزيل CSV');
@@ -1864,6 +1886,7 @@ var App = (function () {
   function startNewProject() {
     confirmDialog('بدء مشروع جديد؟', 'سيتم مسح الملف الحالي وكل التعديلات من هذا الجهاز. احفظ المشروع أولًا إن أردت الرجوع إليه. الإعدادات وقيم الفئات تبقى كما هي.', 'مسح والبدء', function () {
       state = makeInitialState();
+      recompute();
       resetView();
       try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
       render();
@@ -2103,7 +2126,7 @@ var App = (function () {
     spec.nodes.forEach(function (n) { if (n) screen.appendChild(n); });
     var active = document.activeElement;
     var live = !screenChanged && active && active.hasAttribute('data-live') && view.screen.contains(active) ? active : null;
-    var twin = live ? screen.querySelector('#' + live.id) : null;
+    var twin = live ? screen.querySelector('#' + CSS.escape(live.id)) : null;
     if (twin) {
       view.screen.className = 'screen';
       replaceAround(view.screen, screen, live, twin);
@@ -2194,7 +2217,7 @@ var App = (function () {
       conservationCheck: conservationCheck,
       resultIndex: resultIndex,
       isSpecial: isSpecial,
-      parseCsv: parseCsv,
+      parseCsv: Csv.parse,
       parseNumber: parseNumber
     }
   };
@@ -2210,8 +2233,5 @@ var App = (function () {
     document.head.appendChild(script);
     return;
   }
-  var fonts = document.fonts && document.fonts.load ? Promise.all(['700 30px Amiri', '400 15px "IBM Plex Sans Arabic"', '600 15px "IBM Plex Sans Arabic"'].map(function (f) { return document.fonts.load(f, 'ميزان'); })) : Promise.resolve();
-  var limit = new Promise(function (resolve) { setTimeout(resolve, 450); });
-  function start() { App.boot(app); }
-  Promise.race([fonts, limit]).then(start, start);
+  App.boot(app);
 })();

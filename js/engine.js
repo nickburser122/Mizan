@@ -527,4 +527,50 @@ var DemoData = (function () {
   return { TIERS: TIERS, TIER_ORDER: TIER_ORDER, DEPARTMENTS: DEPARTMENTS, POOLS: POOLS, buildDemoPeople: buildDemoPeople };
 })();
 
+var Csv = (function () {
+  'use strict';
+
+  function detectDelimiter(text) {
+    var line = text.slice(0, 65536).split(/\r?\n/)[0] || '';
+    var counts = { ',': 0, ';': 0, '\t': 0 };
+    var quoted = false;
+    for (var i = 0; i < line.length; i++) {
+      var ch = line[i];
+      if (ch === '"') quoted = !quoted;
+      else if (!quoted && counts.hasOwnProperty(ch)) counts[ch]++;
+    }
+    return Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a]; })[0];
+  }
+
+  function parse(text) {
+    text = String(text || '').replace(/^\uFEFF/, '');
+    var delim = detectDelimiter(text);
+    var rows = [], row = [], value = '', quoted = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      if (quoted) {
+        if (ch === '"') { if (text[i + 1] === '"') { value += '"'; i++; } else quoted = false; }
+        else value += ch;
+      } else if (ch === '"') quoted = true;
+      else if (ch === delim) { row.push(value); value = ''; }
+      else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        row.push(value); rows.push(row); row = []; value = '';
+      } else value += ch;
+    }
+    row.push(value);
+    rows.push(row);
+    return rows;
+  }
+
+  function decode(buffer) {
+    var bytes = new Uint8Array(buffer);
+    if (bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le').decode(buffer);
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
+    catch (e) { return new TextDecoder('windows-1256').decode(buffer); }
+  }
+
+  return { parse: parse, decode: decode };
+})();
+
 if (typeof module !== 'undefined' && module.exports) module.exports = Engine;

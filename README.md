@@ -4,10 +4,12 @@ A client-side app that splits incentive pools fairly across employees, so the nu
 ## Structure
 ```
 index.html        design system (CSS) + shell
-js/engine.js      calculation engine, icons, demo data (pure logic)
+js/engine.js      calculation engine, CSV reader, icons, demo data (pure logic)
+js/engine-worker.js runs the engine and large CSV reads off the main thread
+js/workbook.js    builds the Excel report
 js/art.js         brand mark and data-driven SVG illustrations
 js/app.js         UI, state, import/export
-js/xlsx-worker.js reads Excel files off the main thread
+js/xlsx-worker.js reads and writes Excel files off the main thread
 js/selftest.js    22 self-tests, loaded only with ?selftest=1
 fonts/            Amiri and IBM Plex Sans Arabic (woff2)
 vendor/           SheetJS 0.20.3, loaded on demand
@@ -25,6 +27,12 @@ favicon.svg       app icon
 4. **التوزيع**: pin a pool, set days, penalty, custom value and exclusion per person. Undo (Ctrl+Z) and pagination are available.
 5. **النتائج**: KPIs, pool balance, bar charts, filters, sortable table and pagination.
 6. **التصدير**: Excel workbook (RTL, formatted), CSV, save/open the project, conservation check.
+
+## What changed in v1.4
+- **First paint.** The first screen is static HTML in `index.html`, and startup no longer waits for fonts. If you change the text of the first screen in `buildUpload` or `buildRail`, change it in `index.html` too.
+- **Large files.** From 1,500 employees up, the calculation runs in a worker and only edited rows are sent to it. CSV files over 256 KB and the Excel report are also handled in workers. Each falls back to the page if workers are unavailable.
+- **Design.** The black cards (point value) now use the light terracotta tint, in both themes.
+- **Fix.** The currency unit no longer overlaps the number in the pool amount fields.
 
 ## What changed in v1.3
 - **Allocation engine.** Pools are balanced by exchanging one or two people at a time between pools, measured by how far each pool's point value is from the shared one. No time limit is involved, so the same data gives the same result on any device. When pinning overfills one pool, the others share the gap evenly. A funded pool is no longer left empty when someone can fill it.

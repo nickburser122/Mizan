@@ -9,10 +9,9 @@
 <meta name="description" content="ميزان يوزّع الحوافز بالعدل بين الموظفين، بأرقام تقبل المراجعة حتى القرش.">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="manifest" href="manifest.webmanifest">
-<script>(function(){try{var m=localStorage.getItem('themePreference');if(m==='light'||m==='dark')document.documentElement.setAttribute('data-theme',m);}catch(e){}})();</script>
+<script>(function(){try{var m=localStorage.getItem('themePreference');if(m==='light'||m==='dark')document.documentElement.setAttribute('data-theme',m);if('mizan.session.v1' in localStorage)document.documentElement.setAttribute('data-restoring','');}catch(e){}})();</script>
 <link rel="preload" href="fonts/amiri-ar-700.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/plex-ar-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="fonts/plex-ar-600.woff2" as="font" type="font/woff2" crossorigin>
 <script src="js/engine.js" defer></script>
 <script src="js/art.js" defer></script>
 <script src="js/app.js" defer></script>
@@ -132,6 +131,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { -webkit-tap-highlight-color: transparent; }
 ::selection { background: var(--accent-ring); }
 #app { min-height: 100vh; min-height: 100dvh; }
+[data-restoring] .is-boot { visibility: hidden; }
+.is-boot .sa-beam, .is-boot .sa-pan { animation: none; }
 .num { unicode-bidi: isolate; }
 .tabular { font-variant-numeric: tabular-nums; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
@@ -398,23 +399,22 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .amount-card { display: flex; flex-direction: column; gap: 14px; }
 .amount-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .amount-input-wrap { position: relative; }
-.amount-input-wrap .field-input { font-size: 26px; font-weight: 500; min-height: 60px; padding-inline: 16px 56px; letter-spacing: -0.01em; }
-.amount-unit { position: absolute; inset-inline-end: 16px; top: 50%; transform: translateY(-50%); font-size: 12.5px; color: var(--ink-4); pointer-events: none; }
+.amount-input-wrap .field-input { font-size: 26px; font-weight: 500; min-height: 60px; padding-left: 58px; padding-right: 16px; letter-spacing: -0.01em; }
+.amount-unit { position: absolute; left: 16px; top: 50%; transform: translateY(-50%); font-size: 12.5px; color: var(--ink-4); pointer-events: none; }
 .amount-meta { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--ink-3); padding-top: 12px; border-top: 1px dashed var(--line-2); }
 .amount-meta strong { color: var(--success); font-weight: 600; }
 .meta-grid { display: grid; grid-template-columns: 1.4fr 1fr 180px; gap: 14px; }
 
 .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line-2); border-radius: var(--r-lg); overflow: hidden; box-shadow: 0 0 0 1px var(--line-2); }
 .kpi-grid > .card { border-radius: 0; box-shadow: none; }
-.kpi { display: flex; flex-direction: column; gap: 4px; }
+.kpi { display: flex; flex-direction: column; gap: 4px; min-width: 0; container-type: inline-size; }
 .kpi-label { font-size: 12.5px; color: var(--ink-3); font-weight: 500; }
-.kpi-value { font-size: 27px; font-weight: 500; letter-spacing: -0.02em; line-height: 1.25; color: var(--ink); }
+.kpi-value { display: flex; flex-wrap: wrap; align-items: baseline; font-size: clamp(14px, 10.5cqi, 27px); font-weight: 500; letter-spacing: -0.02em; line-height: 1.25; color: var(--ink); }
 .kpi-unit { font-size: 12px; color: var(--ink-4); font-weight: 400; margin-inline-start: 5px; letter-spacing: 0; }
 .kpi-note { font-size: 12px; color: var(--ink-3); margin-top: 2px; }
-.kpi-hero { background: var(--ink); color: var(--bg); box-shadow: none; position: relative; overflow: hidden; }
-.kpi-hero::after { content: ""; position: absolute; inset-inline-end: -30px; bottom: -30px; width: 76px; height: 76px; border-radius: 6px; transform: rotate(45deg); border: 1px solid color-mix(in srgb, var(--accent) 70%, transparent); box-shadow: 0 0 0 12px color-mix(in srgb, var(--accent) 12%, transparent); pointer-events: none; }
-.kpi-hero .kpi-label, .kpi-hero .kpi-note, .kpi-hero .kpi-unit { color: color-mix(in srgb, var(--bg) 62%, transparent); }
-.kpi-hero .kpi-value { color: var(--bg); }
+.kpi-hero { background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--surface); position: relative; overflow: hidden; }
+.kpi-hero .kpi-label { color: var(--accent-ink); }
+.kpi-hero .kpi-note, .kpi-hero .kpi-unit { color: var(--ink-3); }
 
 .pool-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .pool-card { display: flex; flex-direction: column; gap: 14px; }
@@ -438,13 +438,11 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 .filter-summary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; font-size: 12.5px; color: var(--ink-3); }
 .filter-summary .badge { font-weight: 500; }
 
-.k-strip { position: relative; overflow: hidden; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 22px; border-radius: var(--r-lg); background: var(--ink); color: var(--bg); }
+.k-strip { position: relative; overflow: hidden; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 22px; border-radius: var(--r-lg); background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--surface); box-shadow: var(--shadow-1); }
 .k-strip::before { content: ""; position: absolute; inset-inline-start: 0; top: 0; bottom: 0; width: 4px; background: var(--accent); }
-.k-strip-label { font-size: 12.5px; color: color-mix(in srgb, var(--bg) 62%, transparent); }
+.k-strip-label { font-size: 12.5px; color: var(--accent-ink); }
 .k-strip-value { font-size: 26px; font-weight: 500; letter-spacing: -0.02em; line-height: 1.25; }
-.k-strip-value .kpi-unit { color: color-mix(in srgb, var(--bg) 55%, transparent); }
-.k-strip .btn-ghost { background: color-mix(in srgb, var(--bg) 10%, transparent); color: var(--bg); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bg) 18%, transparent); }
-.k-strip .btn-ghost:hover:not(:disabled) { background: color-mix(in srgb, var(--bg) 18%, transparent); }
+.k-strip-value .kpi-unit { color: var(--ink-3); }
 
 .table-wrap { overflow: auto; -webkit-overflow-scrolling: touch; max-height: 620px; border-top: 1px solid var(--line); }
 .data-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; table-layout: fixed; }
@@ -627,7 +625,6 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
   .screen-head p { font-size: 13.5px; }
   .card { padding: 18px; border-radius: 16px; }
   .card-flush .card-head { padding: 16px 18px 0; }
-  .kpi-value { font-size: 22px; }
   .filter-bar { grid-template-columns: 1fr; }
   .filter-chips { flex-wrap: wrap; }
   .unknown-grid { grid-template-columns: 1fr; }
@@ -672,7 +669,26 @@ input[type="number"]::-webkit-inner-spin-button, input[type="number"]::-webkit-o
 </style>
 </head>
 <body>
-<div id="app"></div>
+<div id="app">
+<div class="shell is-boot">
+<aside class="rail">
+<div class="rail-head"><div class="brand"><div class="brand-mark"><svg viewBox="0 0 100 100" aria-hidden="true"><rect width="100" height="100" rx="26" fill="#CE6A48"/><path d="M21 50 50 17l29 33" fill="none" stroke="#FFF6EC" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 48c0 24 13 37 31 37s31-13 31-37c-6 14-17 21-31 21S25 62 19 48z" fill="#FFF6EC"/><path d="M50 37l12 12-12 12-12-12z" fill="#FFD58A"/></svg></div><div class="brand-text"><div class="brand-title">ميزان</div><div class="brand-latin">Mizan</div></div></div><p class="brand-tagline">توزيع الحوافز بالعدل، بأرقام تقبل المراجعة حتى القرش. من عائلة <a class="brand-link" href="https://shareholders-coral.vercel.app/" target="_blank" rel="noopener noreferrer">قسمة ↗</a></p></div>
+<nav class="route" aria-label="خطوات العمل"><div class="rail-label">المسار</div><div class="route-caption"><strong>الملف</strong><span class="num-of">١ / ٦</span></div>
+<ol class="route-list">
+<li class="route-item is-current"><button type="button" class="station"><span class="station-num"><span>١</span></span><span class="station-text"><span class="station-label">الملف</span><span class="station-meta">Excel أو CSV</span></span></button></li>
+<li class="route-item"><button type="button" class="station" disabled><span class="station-num"><span>٢</span></span><span class="station-text"><span class="station-label">ربط الأعمدة</span><span class="station-meta"></span></span></button></li>
+<li class="route-item"><button type="button" class="station" disabled><span class="station-num"><span>٣</span></span><span class="station-text"><span class="station-label">المبالغ</span><span class="station-meta"></span></span></button></li>
+<li class="route-item"><button type="button" class="station" disabled><span class="station-num"><span>٤</span></span><span class="station-text"><span class="station-label">التوزيع</span><span class="station-meta"></span></span></button></li>
+<li class="route-item"><button type="button" class="station" disabled><span class="station-num"><span>٥</span></span><span class="station-text"><span class="station-label">النتائج</span><span class="station-meta"></span></span></button></li>
+<li class="route-item"><button type="button" class="station" disabled><span class="station-num"><span>٦</span></span><span class="station-text"><span class="station-label">التصدير</span><span class="station-meta"></span></span></button></li>
+</ol></nav>
+</aside>
+<div class="stage"><main class="page"><div class="screen">
+<header class="screen-head"><div class="folio" aria-hidden="true"><div class="folio-num">١</div><div class="folio-of">من ٦</div></div><div><div class="eyebrow">الخطوة 1</div><h1>ابدأ بملف الموظفين</h1><p>ارفع جدول Excel أو CSV، أو جرّب البيانات النموذجية. لا يُحسب أي مبلغ قبل مراجعة الأعمدة.</p></div></header>
+<div class="upload-zone"><svg class="scale-art" viewBox="0 0 360 188" width="300" height="157" fill="none" aria-hidden="true"><circle class="a-disc" cx="180" cy="96" r="84"/><path class="a-dial" d="M150 31a46 46 0 0 1 60 0"/><path class="a-line" d="M180 66v106M38 126 70 66l32 60M258 126l32-60 32 60"/><path class="a-solid" d="M150 180c2-11 13-16 30-16s28 5 30 16z"/><path class="a-needle" d="M180 66V28"/><path class="a-beam" d="M70 66Q180 54 290 66"/><path class="a-bowl" d="M32 126h76c0 17-16 26-38 26s-38-9-38-26zM252 126h76c0 17-16 26-38 26s-38-9-38-26z"/><path class="a-point" d="M180 53l9 9-9 9-9-9z"/></svg><div class="upload-title">اسحب الملف هنا أو اضغط للاختيار</div><div class="upload-help">الحقول المطلوبة: الاسم والفئة. ويمكن ربط الوظيفة والإدارة وأيام العمل ونسبة الجزاء وغيرها في الخطوة التالية.</div><div class="upload-formats"><span class="badge badge-neutral">XLSX</span><span class="badge badge-neutral">XLS</span><span class="badge badge-neutral">CSV</span></div></div>
+</div></main></div>
+</div>
+</div>
 <noscript>ميزان يحتاج إلى تفعيل JavaScript ليعمل.</noscript>
 </body>
 </html>
