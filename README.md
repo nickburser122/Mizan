@@ -5,13 +5,18 @@ A client-side app that splits incentive pools fairly across employees, so the nu
 ```
 index.html        design system (CSS) + shell
 js/engine.js      calculation engine, icons, demo data (pure logic)
-js/selftest.js    19 engine/app self-tests
+js/art.js         brand mark and data-driven SVG illustrations
 js/app.js         UI, state, import/export
+js/xlsx-worker.js reads Excel files off the main thread
+js/selftest.js    22 self-tests, loaded only with ?selftest=1
+fonts/            Amiri and IBM Plex Sans Arabic (woff2)
+vendor/           SheetJS 0.20.3, loaded on demand
+favicon.svg       app icon
 ```
 
 ## Entry points
 - `/` or `index.html` runs the app. It picks up your last session automatically.
-- `index.html?selftest=1` runs the engine self-test report (19/19 pass).
+- `index.html?selftest=1` runs the engine self-test report (22/22 pass).
 
 ## Flow
 1. **الملف**: upload an XLSX/XLS/CSV file, load demo data, download the template or open a saved JSON project.
@@ -20,6 +25,14 @@ js/app.js         UI, state, import/export
 4. **التوزيع**: pin a pool, set days, penalty, custom value and exclusion per person. Undo (Ctrl+Z) and pagination are available.
 5. **النتائج**: KPIs, pool balance, bar charts, filters, sortable table and pagination.
 6. **التصدير**: Excel workbook (RTL, formatted), CSV, save/open the project, conservation check.
+
+## What changed in v1.3
+- **Allocation engine.** Pools are balanced by exchanging one or two people at a time between pools, measured by how far each pool's point value is from the shared one. No time limit is involved, so the same data gives the same result on any device. When pinning overfills one pool, the others share the gap evenly. A funded pool is no longer left empty when someone can fill it.
+- **Money.** Half-piastre rounding is consistent, and pool net figures equal the sum of what people are paid.
+- **Import.** Windows-1256 and UTF-16 CSV files are read correctly. A penalty of `1` means 1% when the column uses whole percentages.
+- **Export.** CSV text that starts with a formula character is neutralised.
+- **Design.** New icon (scale, bowl and nuqta), an animated scale on the first screen, and an illustration per step drawn from the current data. New point-value ruler on the results screen.
+- **Speed.** All fonts and libraries are local. The shell stays mounted between updates and the field being typed in is never replaced.
 
 ## What changed in v1.2
 - **New shell, no tab bar.** The pill stepper at the top is gone. A vertical **route rail** on the side replaces it:
@@ -35,7 +48,6 @@ js/app.js         UI, state, import/export
   - Ctrl+S with no data gives feedback instead of doing nothing.
   - Added an error handler when reading project files.
   - Guarded the drop handler.
-- Palette, logo, favicon and dark mode are unchanged.
 
 ## What changed in v1.1
 - **UI:** full redesign. Sticky glass top bar with a pill stepper, bottom action bar, calmer surfaces, dark "hero" KPI cards, CSS bar charts in place of SVG, bottom-sheet modals on mobile, and refined dark mode.

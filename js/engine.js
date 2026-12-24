@@ -60,7 +60,8 @@ var Engine = (function () {
     return null;
   }
 
-  function toPiastres(egp) { return Math.round(egp * 100); }
+  function roundHalfUp(x) { return Math.round(x + 1e-7); }
+  function toPiastres(egp) { return roundHalfUp(egp * 100); }
   function fromPiastres(pi) { return pi / 100; }
   function hasOwn(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
   function normalizePinnedPool(value) { return (value == null || value === '') ? null : value; }
@@ -97,112 +98,151 @@ var Engine = (function () {
     return { budgets: budgets, effectiveGross: effective, N: N, names: names };
   }
 
-  function assignItemsToPools(items, targets, opts) {
-    opts = opts || {};
-    var timeBudgetMs = opts.timeBudgetMs != null ? opts.timeBudgetMs : 1500;
-    var poolNames = Object.keys(targets);
-    var eligiblePools = poolNames.filter(function (p) { return targets[p] > 0; });
-    var assignment = {}, current = {};
-    poolNames.forEach(function (p) { current[p] = 0; });
+  function fairGoals(pools, targets, pinnedWeight, freeWeight) {
+    var goals = {}, active = pools.slice(), remaining = freeWeight;
+    pools.forEach(function (p) { goals[p] = pinnedWeight[p]; remaining += pinnedWeight[p]; });
+    while (active.length) {
+      var total = active.reduce(function (s, p) { return s + targets[p]; }, 0);
+      var ratio = remaining / total;
+      var over = active.filter(function (p) { return pinnedWeight[p] > ratio * targets[p]; });
+      if (!over.length) {
+        active.forEach(function (p) { goals[p] = ratio * targets[p]; });
+        break;
+      }
+      over.forEach(function (p) { remaining -= pinnedWeight[p]; });
+      active = active.filter(function (p) { return over.indexOf(p) < 0; });
+    }
+    return goals;
+  }
 
-    var pinned = [], free = [];
-    items.forEach(function (it) { if (it.pinnedPool != null) pinned.push(it); else free.push(it); });
-    pinned.forEach(function (it) {
+  function assignItemsToPools(items, targets, opts) {
+    var maxRounds = opts && opts.maxRounds != null ? opts.maxRounds : 400;
+    var PAIR_LIMIT = 24;
+    var poolNames = Object.keys(targets);
+    var eligible = poolNames.filter(function (p) { return targets[p] > 0; });
+    var assignment = {}, current = {}, counts = {}, free = [], freeWeight = 0;
+    poolNames.forEach(function (p) { current[p] = 0; counts[p] = 0; });
+    items.forEach(function (it) {
+      if (it.pinnedPool == null) { free.push(it); freeWeight += it.weight; return; }
       assignment[it.id] = it.pinnedPool;
       current[it.pinnedPool] = (current[it.pinnedPool] || 0) + it.weight;
+      counts[it.pinnedPool] = (counts[it.pinnedPool] || 0) + 1;
     });
+    free.sort(function (a, b) { return b.weight - a.weight || compareIds(a.id, b.id); });
 
-    var sortedFree = free.slice().sort(function (a, b) {
-      if (b.weight !== a.weight) return b.weight - a.weight;
-      return compareIds(a.id, b.id);
-    });
-
-    if (eligiblePools.length === 0) {
-      sortedFree.forEach(function (it) {
-        var fallback = poolNames[0] || null;
+    if (!eligible.length) {
+      var fallback = poolNames[0] || null;
+      free.forEach(function (it) {
         assignment[it.id] = fallback;
-        if (fallback) current[fallback] = (current[fallback] || 0) + it.weight;
+        if (fallback) current[fallback] += it.weight;
       });
       return { assignment: assignment, current: current, iterations: 0, converged: true };
     }
 
-    sortedFree.forEach(function (it) {
-      var bestPool = eligiblePools[0];
-      var bestDeficit = targets[bestPool] - current[bestPool];
-      for (var k = 1; k < eligiblePools.length; k++) {
-        var p = eligiblePools[k];
-        var deficit = targets[p] - current[p];
-        if (deficit > bestDeficit) { bestDeficit = deficit; bestPool = p; }
-      }
-      assignment[it.id] = bestPool;
-      current[bestPool] += it.weight;
+    var goals = fairGoals(eligible, targets, current, freeWeight);
+    var classWeights = [], buckets = {}, bundleCache = {};
+    eligible.forEach(function (p) { buckets[p] = []; });
+
+    function put(pool, c, it) {
+      (buckets[pool][c] || (buckets[pool][c] = [])).push(it);
+      current[pool] += it.weight;
+      counts[pool]++;
+      bundleCache[pool] = null;
+    }
+    function take(pool, c) {
+      var it = buckets[pool][c].pop();
+      current[pool] -= it.weight;
+      counts[pool]--;
+      bundleCache[pool] = null;
+      return it;
+    }
+    function occupied(pool) {
+      var list = [];
+      for (var c = 0; c < classWeights.length; c++) if (buckets[pool][c] && buckets[pool][c].length) list.push(c);
+      return list;
+    }
+    function cost(pool, weight) { return targets[pool] * targets[pool] / weight; }
+
+    free.forEach(function (it) {
+      if (!classWeights.length || classWeights[classWeights.length - 1] !== it.weight) classWeights.push(it.weight);
+      var best = eligible[0];
+      for (var i = 1; i < eligible.length; i++) if (goals[eligible[i]] - current[eligible[i]] > goals[best] - current[best]) best = eligible[i];
+      put(best, classWeights.length - 1, it);
     });
 
-    var itemById = {};
-    items.forEach(function (it) { itemById[it.id] = it; });
+    eligible.forEach(function (p) {
+      if (counts[p] > 0) return;
+      var best = null;
+      eligible.forEach(function (q) {
+        if (counts[q] < 2) return;
+        occupied(q).forEach(function (c) {
+          var w = classWeights[c];
+          var delta = cost(p, w) + cost(q, current[q] - w) - cost(q, current[q]);
+          if (!best || delta < best.delta) best = { delta: delta, pool: q, c: c };
+        });
+      });
+      if (best) put(p, best.c, take(best.pool, best.c));
+    });
 
-    var iterations = 0, timeUp = false, start = now();
-    var swapWindow = opts.swapWindow != null ? opts.swapWindow : 24;
-    var maxPasses = opts.maxPasses != null ? opts.maxPasses : 40;
-    var freeIds = sortedFree.map(function (it) { return it.id; });
-    var pass = 0, movedInLastPass = true;
-
-    while (movedInLastPass && pass < maxPasses) {
-      if ((now() - start) >= timeBudgetMs) { timeUp = true; break; }
-      pass++;
-      movedInLastPass = false;
-
-      for (var fi = 0; fi < freeIds.length; fi++) {
-        iterations++;
-        var id = freeIds[fi];
-        var it = itemById[id];
-        var fromPool = assignment[id];
-        var bestGain = 0, bestPool = null;
-        for (var pi = 0; pi < eligiblePools.length; pi++) {
-          var toPool = eligiblePools[pi];
-          if (toPool === fromPool) continue;
-          var newFrom = current[fromPool] - it.weight;
-          var newTo = current[toPool] + it.weight;
-          var delta = (Math.abs(newFrom - targets[fromPool]) - Math.abs(current[fromPool] - targets[fromPool])) +
-            (Math.abs(newTo - targets[toPool]) - Math.abs(current[toPool] - targets[toPool]));
-          if (delta < bestGain - 1e-9) { bestGain = delta; bestPool = toPool; }
+    function bundles(pool) {
+      if (bundleCache[pool]) return bundleCache[pool];
+      var occ = occupied(pool);
+      var list = [{ w: 0, c: [] }];
+      occ.forEach(function (c, i) {
+        list.push({ w: classWeights[c], c: [c] });
+        if (occ.length > PAIR_LIMIT) return;
+        for (var j = i; j < occ.length; j++) {
+          if (j === i && buckets[pool][c].length < 2) continue;
+          list.push({ w: classWeights[c] + classWeights[occ[j]], c: [c, occ[j]] });
         }
-        if (bestPool) {
-          current[fromPool] -= it.weight;
-          current[bestPool] += it.weight;
-          assignment[id] = bestPool;
-          movedInLastPass = true;
-        }
+      });
+      list.sort(function (a, b) { return a.w - b.w || a.c.length - b.c.length || (a.c[0] || 0) - (b.c[0] || 0); });
+      bundleCache[pool] = list;
+      return list;
+    }
+
+    var epsilon = Math.max(freeWeight, 1) * 1e-12;
+    function exchange(p, q) {
+      if (!counts[p] || !counts[q]) return false;
+      var ideal = (current[p] * targets[q] - current[q] * targets[p]) / (targets[p] + targets[q]);
+      var before = cost(p, current[p]) + cost(q, current[q]);
+      var fromP = bundles(p), fromQ = bundles(q);
+      var bestGain = epsilon, best = null, j = 0;
+      function consider(x, y) {
+        if (!x || !y) return;
+        var shift = x.c.length - y.c.length;
+        if (counts[p] - shift < 1 || counts[q] + shift < 1) return;
+        var a = current[p] - x.w + y.w, b = current[q] + x.w - y.w;
+        if (a <= 0 || b <= 0) return;
+        var gain = before - cost(p, a) - cost(q, b);
+        if (gain > bestGain) { bestGain = gain; best = [x, y]; }
       }
+      for (var i = 0; i < fromP.length; i++) {
+        while (j < fromQ.length && fromQ[j].w < fromP[i].w - ideal) j++;
+        consider(fromP[i], fromQ[j]);
+        consider(fromP[i], fromQ[j - 1]);
+      }
+      if (!best) return false;
+      var out = best[0].c.map(function (c) { return [c, take(p, c)]; });
+      var back = best[1].c.map(function (c) { return [c, take(q, c)]; });
+      out.forEach(function (e) { put(q, e[0], e[1]); });
+      back.forEach(function (e) { put(p, e[0], e[1]); });
+      return true;
+    }
 
-      for (var a = 0; a < freeIds.length; a++) {
-        var idA = freeIds[a];
-        var itA = itemById[idA];
-        var poolA = assignment[idA];
-        var bLimit = Math.min(freeIds.length, a + 1 + swapWindow);
-        for (var b = a + 1; b < bLimit; b++) {
-          iterations++;
-          var idB = freeIds[b];
-          var itB = itemById[idB];
-          var poolB = assignment[idB];
-          if (poolA === poolB) continue;
-          var newA = current[poolA] - itA.weight + itB.weight;
-          var newB = current[poolB] - itB.weight + itA.weight;
-          var oldTerms = Math.abs(current[poolA] - targets[poolA]) + Math.abs(current[poolB] - targets[poolB]);
-          var newTerms = Math.abs(newA - targets[poolA]) + Math.abs(newB - targets[poolB]);
-          if (newTerms < oldTerms - 1e-9) {
-            current[poolA] = newA;
-            current[poolB] = newB;
-            assignment[idA] = poolB;
-            assignment[idB] = poolA;
-            movedInLastPass = true;
-            poolA = poolB;
-          }
-        }
+    var rounds = 0, improved = eligible.length > 1 && free.length > 0;
+    while (improved && rounds < maxRounds) {
+      rounds++;
+      improved = false;
+      for (var a = 0; a < eligible.length; a++) {
+        for (var b = a + 1; b < eligible.length; b++) if (exchange(eligible[a], eligible[b])) improved = true;
       }
     }
 
-    return { assignment: assignment, current: current, iterations: iterations, converged: !movedInLastPass && !timeUp, timeUp: timeUp, passes: pass };
+    eligible.forEach(function (p) {
+      occupied(p).forEach(function (c) { buckets[p][c].forEach(function (it) { assignment[it.id] = p; }); });
+    });
+    return { assignment: assignment, current: current, iterations: rounds, converged: !improved };
   }
 
   function distributePoolPiastres(grossPiastres, members) {
@@ -214,9 +254,9 @@ var Engine = (function () {
     var floors = raw.map(Math.floor);
     var allocated = floors.reduce(function (a, b) { return a + b; }, 0);
     var remainder = grossPiastres - allocated;
-    var order = members.map(function (m, i) { return { i: i, id: m.id, weight: m.weight, frac: raw[i] - floors[i] }; });
+    var order = members.map(function (m, i) { return { i: i, id: m.id, weight: m.weight, frac: Math.round((raw[i] - floors[i]) * 1e6) }; });
     order.sort(function (a, b) {
-      if (Math.abs(b.frac - a.frac) > 1e-9) return b.frac - a.frac;
+      if (b.frac !== a.frac) return b.frac - a.frac;
       if (b.weight !== a.weight) return b.weight - a.weight;
       return compareIds(a.id, b.id);
     });
@@ -341,8 +381,13 @@ var Engine = (function () {
           actualWeight: actualWeight,
           deviation: deviation,
           zeroBudgetWithMembers: zeroBudgetWithMembers,
-          memberCount: members.length
+          memberCount: members.length,
+          paidNetPiastres: 0
         };
+
+        if (deviation != null && !zeroBudgetWithMembers && Math.abs(deviation) >= 0.02) {
+          warnings.push({ code: 'UNEVEN_POOL', poolName: poolName, message: 'قيمة النقطة في "' + poolName + '" تختلف عن الهدف بنسبة ' + (deviation * 100).toFixed(2) + '% — العدد أو التثبيت الحالي لا يسمح بتوازن أدق' });
+        }
 
         if (poolResults[poolName].roundingAdjusted) {
           warnings.push({ code: 'POOL_ROUNDED', poolName: poolName, message: 'تم تعديل إجمالي "' + poolName + '" من ' + fromPiastres(toPiastres(poolDef.gross)).toFixed(2) + ' إلى ' + fromPiastres(effGrossPiastres).toFixed(2) + ' ليناسب التقريب' });
@@ -353,7 +398,8 @@ var Engine = (function () {
 
         for (var mi = 0; mi < members.length; mi++) {
           var grossPiastres = grossStepPerMember[mi] * stepUnit;
-          var taxPiastres = Math.round(grossPiastres * poolDef.taxRate);
+          var taxPiastres = roundHalfUp(grossPiastres * poolDef.taxRate);
+          poolResults[poolName].paidNetPiastres += grossPiastres - taxPiastres;
           peopleResultsById[members[mi].id] = {
             id: members[mi].id,
             pool: poolName,

@@ -1,7 +1,7 @@
 var APP_NAME = 'ميزان';
 var APP_NAME_LATIN = 'Mizan';
-var APP_VERSION = '1.2.0';
-var BRAND_MARK_SVG = '<svg viewBox="0 0 100 100" role="img" aria-label="' + APP_NAME + '"><defs><linearGradient id="bm-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#E58B66"/><stop offset="1" stop-color="#C75E3D"/></linearGradient></defs><rect width="100" height="100" rx="26" fill="url(#bm-grad)"/><g fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round"><path d="M50 28v46M37 76h26M22 36h56" stroke-width="6"/><path d="M26 37l-9 21M26 37l9 21M74 37l-9 21M74 37l9 21" stroke-width="3.5"/></g><g fill="#fff"><circle cx="50" cy="25" r="5"/><path d="M13 58h26a13 13 0 0 1-26 0zM61 58h26a13 13 0 0 1-26 0z"/></g></svg>';
+var APP_VERSION = '1.3.0';
+var BRAND_MARK_SVG = Art.mark;
 
 var App = (function () {
   'use strict';
@@ -27,7 +27,8 @@ var App = (function () {
     BAD_DAYS: 'أيام عمل خارج الفترة',
     BAD_MANUAL_FACTOR: 'معاملات يدوية غير صالحة',
     POOL_ROUNDED: 'مجمعات عُدّلت للتقريب',
-    ZERO_BUDGET_POOL: 'مجمعات بلا مبلغ'
+    ZERO_BUDGET_POOL: 'مجمعات بلا مبلغ',
+    UNEVEN_POOL: 'مجمعات بعيدة عن التوازن'
   };
 
   var state;
@@ -40,7 +41,10 @@ var App = (function () {
   var viewPage = 0;
   var lastScreen = -1;
   var amountDrafts = {};
-  var renderQueued = false;
+  var renderTimer = null;
+  var pointerDown = false;
+  var view = null;
+  var excelPromise = null;
   var quotaWarned = false;
 
   function emptyFilters() { return { search: '', dept: '', tier: '', pool: '', special: false, excluded: false }; }
@@ -64,12 +68,34 @@ var App = (function () {
   }
 
   function debounce(fn, wait) {
-    var timer;
-    return function () {
+    var timer = null;
+    function run() {
       var args = arguments, ctx = this;
       clearTimeout(timer);
-      timer = setTimeout(function () { fn.apply(ctx, args); }, wait);
+      timer = setTimeout(function () { timer = null; fn.apply(ctx, args); }, wait);
+    }
+    run.cancel = function () {
+      var pending = timer !== null;
+      clearTimeout(timer);
+      timer = null;
+      return pending;
     };
+    return run;
+  }
+
+  function whenIdle(fn) {
+    if (window.requestIdleCallback) window.requestIdleCallback(fn, { timeout: 2000 });
+    else setTimeout(fn, 60);
+  }
+
+  function fragmentFrom(markup) {
+    var holder = document.createElement('div');
+    holder.innerHTML = markup;
+    return holder.firstChild;
+  }
+
+  function currentPeriod() {
+    try { return new Intl.DateTimeFormat('ar-EG-u-nu-latn', { month: 'long', year: 'numeric' }).format(new Date()); } catch (e) { return ''; }
   }
 
   function sanitizeFilename(name) {
@@ -170,7 +196,7 @@ var App = (function () {
     return {
       screen: 0,
       title: 'توزيع الحوافز',
-      period: 'أغسطس 2026',
+      period: currentPeriod(),
       periodDays: 30,
       tiers: settings.tiers,
       pools: settings.pools,
@@ -231,7 +257,9 @@ var App = (function () {
     return next;
   }
 
-  var saveSession = debounce(function () {
+  var saveSession = debounce(function () { whenIdle(writeSession); }, 600);
+
+  function writeSession() {
     if (!state) return;
     try {
       if (!state.people.length) { localStorage.removeItem(SESSION_KEY); return; }
@@ -239,7 +267,7 @@ var App = (function () {
     } catch (e) {
       if (!quotaWarned) { quotaWarned = true; showToast('الملف كبير على الحفظ التلقائي — استخدم «حفظ المشروع» للاحتفاظ بعملك'); }
     }
-  }, 600);
+  }
 
   function normalizeHeader(header) {
     return Engine.normalizeArabic(header || '').replace(/[^\u0600-\u06FFa-z0-9]/g, '');
@@ -300,10 +328,16 @@ var App = (function () {
     var m = state.mapping;
     var ix = {};
     Object.keys(m).forEach(function (k) { ix[k] = headerIndex(m[k]); });
+    function isPercentText(value) { return /[%٪]/.test(String(value)); }
+    var wholePercents = state.rawRows.some(function (row) {
+      var value = cell(row, ix.penaltyRate);
+      return !isPercentText(value) && parseNumber(value) > 1;
+    });
     state.people = state.rawRows.map(function (row, index) {
       var rawTier = String(cell(row, ix.tier)).trim();
-      var penalty = parseNumber(cell(row, ix.penaltyRate));
-      if (penalty != null && penalty > 1) penalty /= 100;
+      var rawPenalty = cell(row, ix.penaltyRate);
+      var penalty = parseNumber(rawPenalty);
+      if (penalty != null && !isPercentText(rawPenalty) && (penalty > 1 || (penalty === 1 && wholePercents))) penalty /= 100;
       return {
         id: index + 1,
         name: String(cell(row, ix.name)).trim(),
@@ -376,24 +410,56 @@ var App = (function () {
     return rows;
   }
 
+  function decodeText(buffer) {
+    var bytes = new Uint8Array(buffer);
+    if (bytes[0] === 0xFF && bytes[1] === 0xFE) return new TextDecoder('utf-16le').decode(buffer);
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
+    catch (e) { return new TextDecoder('windows-1256').decode(buffer); }
+  }
+
+  function loadExcelEngine() {
+    if (window.XLSX) return Promise.resolve();
+    if (excelPromise) return excelPromise;
+    excelPromise = new Promise(function (resolve, reject) {
+      var script = document.createElement('script');
+      script.src = 'vendor/xlsx.full.min.js';
+      script.onload = function () { window.__sheetJsLoadFailed = false; resolve(); };
+      script.onerror = function () { excelPromise = null; window.__sheetJsLoadFailed = true; reject(new Error('excel')); };
+      document.head.appendChild(script);
+    });
+    return excelPromise;
+  }
+
+  function readInWorker(buffer) {
+    return new Promise(function (resolve, reject) {
+      var worker = new Worker('js/xlsx-worker.js');
+      worker.onmessage = function (e) { worker.terminate(); if (e.data.rows) resolve(e.data.rows); else reject(new Error('read')); };
+      worker.onerror = function (e) { e.preventDefault(); worker.terminate(); reject(new Error('worker')); };
+      worker.postMessage(buffer);
+    });
+  }
+
+  function readOnPage(buffer) {
+    return loadExcelEngine().then(function () {
+      var workbook = window.XLSX.read(buffer, { type: 'array', dense: true, cellDates: true });
+      return window.XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1, defval: '' });
+    });
+  }
+
   function importFile(file) {
     var extension = (file.name.split('.').pop() || '').toLowerCase();
     if (['csv', 'txt', 'xlsx', 'xls', 'xlsm'].indexOf(extension) < 0) { showToast('صيغة غير مدعومة — استخدم Excel أو CSV'); return; }
     if (extension === 'csv' || extension === 'txt') {
-      var reader = new FileReader();
-      reader.onload = function () { acceptRows(parseCsv(String(reader.result || '')), file.name); };
-      reader.onerror = function () { showToast('تعذر قراءة الملف'); };
-      reader.readAsText(file, 'UTF-8');
+      file.arrayBuffer().then(function (buffer) { acceptRows(parseCsv(decodeText(buffer)), file.name); }).catch(function () { showToast('تعذر قراءة الملف'); });
       return;
     }
-    if (!window.XLSX) { showToast(window.__sheetJsLoadFailed ? 'محرك Excel غير متاح — احفظ الملف بصيغة CSV وارفعه' : 'محرك Excel ما زال يُحمَّل، حاول بعد لحظة'); return; }
     importing = true;
     render();
     file.arrayBuffer().then(function (buffer) {
-      var workbook = window.XLSX.read(buffer, { type: 'array', dense: true, cellDates: true });
-      var sheet = workbook.Sheets[workbook.SheetNames[0]];
+      return readInWorker(buffer).catch(function () { return readOnPage(buffer); });
+    }).then(function (rows) {
       importing = false;
-      acceptRows(window.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' }), file.name);
+      acceptRows(rows, file.name);
     }).catch(function () {
       importing = false;
       render();
@@ -429,7 +495,10 @@ var App = (function () {
   }
 
   function downloadTemplate() {
-    if (!window.XLSX) { showToast('قالب Excel يحتاج محرك Excel — تأكد من الاتصال بالإنترنت'); return; }
+    if (!window.XLSX) {
+      loadExcelEngine().then(downloadTemplate, function () { showToast('تعذر تجهيز قالب Excel — حاول مرة أخرى'); });
+      return;
+    }
     var wb = window.XLSX.utils.book_new();
     wb.Workbook = { Views: [{ RTL: true }] };
     var staff = [
@@ -509,13 +578,15 @@ var App = (function () {
     showToast('تم التراجع عن آخر تعديل');
   }
 
-  function scheduleRender() {
-    if (renderQueued) return;
-    renderQueued = true;
-    setTimeout(function () { renderQueued = false; render(); }, 0);
+  function scheduleRender(delay) {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(function () {
+      if (pointerDown) { scheduleRender(40); return; }
+      render();
+    }, delay || 0);
   }
 
-  function editPerson(id, patch) {
+  function editPerson(id, patch, delay) {
     var target = state.people.find(function (p) { return p.id === id; });
     if (!target) return;
     var changed = Object.keys(patch).some(function (k) { return target[k] !== patch[k]; });
@@ -523,11 +594,13 @@ var App = (function () {
     pushHistory();
     state.people = state.people.map(function (p) { return p.id === id ? Object.assign({}, p, patch) : p; });
     recompute();
-    scheduleRender();
+    scheduleRender(delay);
   }
 
   function goTo(i) {
     if (!canVisit(i)) return;
+    applySearch.cancel();
+    if (commitAmounts.cancel()) recompute();
     state.screen = i;
     render();
   }
@@ -676,7 +749,7 @@ var App = (function () {
     wrap.appendChild(folio);
     var copy = el('div', null, [el('div', 'eyebrow', [eyebrow]), el('h1', null, [title]), subtitle ? el('p', null, [subtitle]) : null]);
     wrap.appendChild(copy);
-    if (aside) wrap.appendChild(el('div', 'screen-head-aside', aside));
+    if (aside) wrap.appendChild(el('div', 'screen-head-aside', [fragmentFrom(aside)]));
     return wrap;
   }
 
@@ -785,46 +858,33 @@ var App = (function () {
     return '';
   }
 
-  var lastTilt = null;
-
-  function balanceTilt() {
-    if (!state.result || !state.result.ok) return 7;
+  function worstDeviation() {
     var worst = 0;
     Object.keys(state.result.poolResults).forEach(function (n) {
       var d = state.result.poolResults[n].deviation;
       if (d != null && isFinite(d) && Math.abs(d) > Math.abs(worst)) worst = d;
     });
-    return Math.round(Engine.clamp(worst * 350, -9, 9) * 10) / 10;
+    return worst;
   }
 
   function buildBalance() {
     var ok = state.result && state.result.ok;
-    var tilt = balanceTilt();
-    var from = lastTilt == null ? 0 : lastTilt;
-    var moving = lastTilt !== tilt;
-    lastTilt = tilt;
-    var box = el('section', 'balance' + (ok ? '' : ' is-idle') + (moving ? ' is-moving' : ''));
+    var worst = ok ? worstDeviation() : 0;
+    var tilt = ok ? Math.round(Engine.clamp(worst * 350, -9, 9) * 10) / 10 : 7;
+    var box = el('section', 'balance' + (ok ? '' : ' is-idle'));
     box.setAttribute('aria-label', 'ميزان التوزيع');
-    var dy = function (deg) { return Math.round(44 * Math.sin(deg * Math.PI / 180) * 100) / 100; };
-    var svgNs = 'http://www.w3.org/2000/svg';
-    var holder = document.createElement('div');
-    holder.innerHTML = '<svg class="balance-glyph" viewBox="0 0 120 62" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" xmlns="' + svgNs + '">' +
+    var svg = fragmentFrom('<svg class="balance-glyph" viewBox="0 0 120 62" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
       '<path d="M60 14v42M46 57h28"/>' +
-      '<g class="beam-group"><path d="M16 14h88" stroke-width="2"/></g>' +
+      '<g class="beam-group"><path d="M16 14h88" stroke-width="2"/>' +
       '<g class="pan-r"><path d="M104 14l-10 22M104 14l10 22"/><path class="pan" d="M92 36h24a12 12 0 0 1-24 0z"/></g>' +
-      '<g class="pan-l"><path d="M16 14l-10 22M16 14l10 22"/><path class="pan" d="M4 36h24a12 12 0 0 1-24 0z"/></g>' +
-      '<circle cx="60" cy="14" r="3.2" fill="currentColor" stroke="none"/></svg>';
-    var svg = holder.firstChild;
-    svg.style.setProperty('--from', from + 'deg');
-    svg.style.setProperty('--to', tilt + 'deg');
-    svg.style.setProperty('--pr-from', dy(from) + 'px');
-    svg.style.setProperty('--pr-to', dy(tilt) + 'px');
-    svg.style.setProperty('--pl-from', (-dy(from)) + 'px');
-    svg.style.setProperty('--pl-to', (-dy(tilt)) + 'px');
+      '<g class="pan-l"><path d="M16 14l-10 22M16 14l10 22"/><path class="pan" d="M4 36h24a12 12 0 0 1-24 0z"/></g></g>' +
+      '<path class="pivot" d="M60 9l5 5-5 5-5-5z"/></svg>');
+    svg.setAttribute('style', '--tilt:' + tilt + 'deg');
     var status;
     if (!ok) status = el('span', 'badge badge-neutral', [state.people.length ? 'بانتظار الحساب' : 'فارغ']);
-    else if (Math.abs(tilt) < 0.6) status = el('span', 'badge badge-success', ['متزن']);
-    else status = el('span', 'badge badge-warning', ['انحراف طفيف']);
+    else if (Math.abs(worst) < 0.005) status = el('span', 'badge badge-success', ['متزن']);
+    else if (Math.abs(worst) < 0.02) status = el('span', 'badge badge-warning', ['انحراف طفيف']);
+    else status = el('span', 'badge badge-danger', ['غير متزن']);
     box.appendChild(el('div', 'balance-head', [el('span', 'balance-title', ['نصيب النقطة']), status]));
     box.appendChild(svg);
     box.appendChild(el('div', 'balance-k tabular', [num(ok ? formatEGP(state.result.k, 4) : '—'), ok ? el('span', 'kpi-unit', ['ج.م']) : null]));
@@ -890,7 +950,7 @@ var App = (function () {
       b.setAttribute('aria-pressed', active ? 'true' : 'false');
       b.setAttribute('aria-label', opt[2]);
       b.title = opt[2];
-      b.addEventListener('click', function () { applyTheme(opt[0]); render(); });
+      b.addEventListener('click', function () { applyTheme(opt[0]); syncNode(view.rail, buildRail(computeValidation())); });
       wrap.appendChild(b);
     });
     return wrap;
@@ -939,7 +999,7 @@ var App = (function () {
     input.tabIndex = -1;
     input.setAttribute('aria-hidden', 'true');
     var zone = el('div', 'upload-zone', [
-      el('div', 'upload-glyph', [iconEl('upload')]),
+      fragmentFrom(Art.scale()),
       el('div', 'upload-title', ['اسحب الملف هنا أو اضغط للاختيار']),
       el('div', 'upload-help', ['الحقول المطلوبة: الاسم والفئة. ويمكن ربط الوظيفة والإدارة وأيام العمل ونسبة الجزاء وغيرها في الخطوة التالية.']),
       el('div', 'upload-formats', [el('span', 'badge badge-neutral', ['XLSX']), el('span', 'badge badge-neutral', ['XLS']), el('span', 'badge badge-neutral', ['CSV'])])
@@ -985,7 +1045,7 @@ var App = (function () {
   }
 
   function buildMapping(validation) {
-    var nodes = [screenHead('الخطوة 2', 'راجع ربط الأعمدة', 'اختر العمود المقابل لكل حقل. المعاينة والتحقق يتحدّثان فورًا.')];
+    var nodes = [screenHead('الخطوة 2', 'راجع ربط الأعمدة', 'اختر العمود المقابل لكل حقل. المعاينة والتحقق يتحدّثان فورًا.', Art.threads(FIELDS.map(function (f) { return headerIndex(state.mapping[f.key]); }), state.headers.length))];
     var mapCard = el('section', 'card');
     mapCard.appendChild(cardHead('الحقول', state.fileName ? (state.fileName + ' — ' + state.rawRows.length + ' صفًا، ' + state.headers.length + ' عمودًا') : null));
     var grid = el('div', 'mapping-grid');
@@ -1103,10 +1163,10 @@ var App = (function () {
     ]);
   }
 
-  var commitAmounts = debounce(function () { recompute(); render(); }, 260);
+  var commitAmounts = debounce(function () { recompute(); scheduleRender(); }, 180);
 
   function buildAmounts() {
-    var nodes = [screenHead('الخطوة 3', 'المبالغ والفترة', 'أدخل الإجمالي قبل الخصم لكل مجمع. نصيب النقطة يتحدّث أثناء الكتابة.')];
+    var nodes = [screenHead('الخطوة 3', 'المبالغ والفترة', 'أدخل الإجمالي قبل الخصم لكل مجمع. نصيب النقطة يتحدّث أثناء الكتابة.', Art.coins(Object.keys(state.pools).map(function (n) { return state.pools[n].gross; })))];
     var grid = el('div', 'amount-grid');
     Object.keys(state.pools).forEach(function (name, i) {
       var pool = state.pools[name];
@@ -1115,6 +1175,7 @@ var App = (function () {
       var wrap = el('div', 'amount-input-wrap');
       var input = el('input', 'field-input tabular');
       input.id = 'amount-' + i;
+      input.setAttribute('data-live', '');
       input.type = 'text';
       input.inputMode = 'decimal';
       input.dir = 'ltr';
@@ -1199,7 +1260,7 @@ var App = (function () {
     if (pool.deviation == null) return el('span', 'badge badge-neutral', ['—']);
     var abs = Math.abs(pool.deviation);
     var tone = abs < 0.005 ? 'badge-success' : (abs < 0.02 ? 'badge-warning' : 'badge-danger');
-    var badge = el('span', 'badge ' + tone, [num((pool.deviation > 0 ? '+' : '') + formatPercent(pool.deviation, 2))]);
+    var badge = el('span', 'badge ' + tone, [num(abs < 0.00005 ? '0.00%' : (pool.deviation > 0 ? '+' : '') + formatPercent(pool.deviation, 2))]);
     badge.title = 'انحراف الوزن المحقق عن الهدف';
     return badge;
   }
@@ -1210,10 +1271,10 @@ var App = (function () {
       var p = result.poolResults[name];
       var card = el('div', 'card pool-card');
       card.appendChild(el('div', 'pool-card-head', [el('div', 'pool-name', [name]), deviationBadge(p)]));
-      card.appendChild(el('div', 'pool-net tabular', [num(formatEGP(p.net, 2)), el('span', 'kpi-unit', ['صافي'])]));
+      card.appendChild(el('div', 'pool-net tabular', [num(formatEGP(p.paidNetPiastres / 100, 2)), el('span', 'kpi-unit', ['صافي'])]));
       card.appendChild(el('div', 'pool-stats', [
         el('div', 'pool-stat', [el('span', null, ['الإجمالي']), el('strong', null, [num(formatEGP(p.effectiveGross, 0))])]),
-        el('div', 'pool-stat', [el('span', null, ['الخصم']), el('strong', null, [num(formatEGP(p.effectiveGross - p.net, 0))])]),
+        el('div', 'pool-stat', [el('span', null, ['الخصم']), el('strong', null, [num(formatEGP(p.effectiveGross - p.paidNetPiastres / 100, 0))])]),
         el('div', 'pool-stat', [el('span', null, ['المستحقون']), el('strong', null, [num(String(p.memberCount))])])
       ]));
       if (p.roundingAdjusted) card.appendChild(el('div', 'field-help', ['عُدّل الإجمالي من ', num(formatEGP(p.gross, 2)), ' إلى ', num(formatEGP(p.effectiveGross, 2)), ' للتقريب']));
@@ -1236,7 +1297,7 @@ var App = (function () {
     var counts = {};
     warnings.forEach(function (w) { counts[w.code] = (counts[w.code] || 0) + 1; });
     var parts = Object.keys(counts).map(function (code) { return (WARNING_LABELS[code] || code) + ' (' + counts[code] + ')'; });
-    return notice('warning', 'info', ['تنبيهات صُحّحت تلقائيًا: ' + parts.join('، ')]);
+    return notice('warning', 'info', ['تنبيهات تستحق المراجعة: ' + parts.join('، ')]);
   }
 
   function resultIndex() {
@@ -1290,6 +1351,7 @@ var App = (function () {
     var search = el('input', 'field-input');
     search.id = 'filter-search';
     search.type = 'search';
+    search.setAttribute('data-live', '');
     search.value = state.filters.search;
     search.placeholder = 'اسم أو وظيفة…';
     search.autocomplete = 'off';
@@ -1366,7 +1428,7 @@ var App = (function () {
   }
 
   function buildAllocation() {
-    var nodes = [screenHead('الخطوة 4', 'التوزيع والحالات الخاصة', 'الحساب يتم على كامل العدد. ثبّت مجمعًا أو عدّل الأيام والجزاء، ويُعاد التوزيع فورًا. الفلاتر للعرض فقط.')];
+    var nodes = [screenHead('الخطوة 4', 'التوزيع والحالات الخاصة', 'الحساب يتم على كامل العدد. ثبّت مجمعًا أو عدّل الأيام والجزاء، ويُعاد التوزيع فورًا. الفلاتر للعرض فقط.', state.result && state.result.ok ? Art.points(Object.keys(state.result.poolResults).map(function (n) { return state.result.poolResults[n].actualWeight; })) : null)];
     var ok = state.result && state.result.ok;
     var strip = el('div', 'k-strip');
     strip.appendChild(el('div', null, [el('div', 'k-strip-label', ['صافي النقطة — التوزيع الحالي']), el('div', 'k-strip-value tabular', [num(ok ? formatEGP(state.result.k, 4) : '—'), ok ? el('span', 'kpi-unit', ['ج.م']) : null])]));
@@ -1430,7 +1492,7 @@ var App = (function () {
         var sw = el('label', 'switch');
         var cb = el('input'); cb.type = 'checkbox'; cb.id = 'alloc-exclude-' + person.id; cb.checked = !!person.excluded;
         cb.setAttribute('aria-label', 'استبعاد — ' + person.name);
-        cb.addEventListener('change', function () { editPerson(person.id, { excluded: cb.checked }); });
+        cb.addEventListener('change', function () { editPerson(person.id, { excluded: cb.checked }, 200); });
         sw.appendChild(cb); sw.appendChild(el('span', 'switch-track'));
         row.appendChild(el('td', null, [sw]));
         row.appendChild(el('td', 'num-cell strong', [num(ok && r ? formatEGP(r.netPiastres / 100, 2) : '—')]));
@@ -1483,8 +1545,26 @@ var App = (function () {
     return el('div', 'chart-grid', [c1, c2]);
   }
 
+  function buildFairness(res) {
+    var names = Object.keys(res.poolResults).filter(function (n) { return res.poolResults[n].deviation != null && !res.poolResults[n].zeroBudgetWithMembers; });
+    if (!names.length) return null;
+    var range = Math.max(0.005, Math.abs(worstDeviation()) * 1.25);
+    var card = el('section', 'card', [cardHead('قيمة النقطة في كل مجمع', 'كلما اقتربت العلامات من خط المنتصف تساوى نصيب أصحاب النقاط المتساوية')]);
+    var list = el('div', 'bar-list');
+    names.forEach(function (name) {
+      var p = res.poolResults[name];
+      var marker = el('span', 'fair-marker' + (Math.abs(p.deviation) >= 0.02 ? ' is-far' : ''));
+      marker.style.left = Engine.clamp(50 + p.deviation / range * 50, 1, 99) + '%';
+      var label = el('div', 'bar-label', [name]); label.title = name;
+      list.appendChild(el('div', 'bar-row', [label, el('div', 'fair-track', [marker]), el('div', 'bar-value tabular', [num(formatEGP(p.paidNetPiastres / 100 / p.actualWeight, 4))])]));
+    });
+    card.appendChild(list);
+    card.appendChild(el('div', 'fair-foot', [el('span', null, ['خط المنتصف ', num(formatEGP(res.k, 4)), ' ج.م']), el('span', null, ['مدى المسطرة ', num('±' + formatPercent(range, 2))])]));
+    return card;
+  }
+
   function buildDashboard() {
-    var nodes = [screenHead('الخطوة 5', 'النتائج', 'الأرقام محسوبة على كامل العدد. البحث والفلاتر تغيّر العرض فقط.')];
+    var nodes = [screenHead('الخطوة 5', 'النتائج', 'الأرقام محسوبة على كامل العدد. البحث والفلاتر تغيّر العرض فقط.', state.result && state.result.ok ? Art.curve(state.result.people.map(function (r) { return r.netPiastres; })) : null)];
     if (!state.result || !state.result.ok) {
       nodes.push(engineErrorNotice() || notice('danger', 'alert', ['لا توجد نتائج بعد']));
       return { nodes: nodes, back: { label: 'التوزيع', fn: function () { goTo(3); } } };
@@ -1499,6 +1579,7 @@ var App = (function () {
       kpiCard('نصيب النقطة', formatEGP(res.k, 4), 'ج.م', 'صافي لكل نقطة', true)
     ]));
     nodes.push(buildPoolCards(res));
+    nodes.push(buildFairness(res));
     nodes.push(buildCharts());
     var filtered = filteredPeople();
     nodes.push(buildFilterCard(filtered.length));
@@ -1612,7 +1693,7 @@ var App = (function () {
     Object.keys(state.pools).forEach(function (name) {
       var p = state.result.poolResults[name];
       if (!p) return;
-      rows.push(['المجمع', name, 'الإجمالي المدخل', p.gross, 'الإجمالي المستخدم', p.effectiveGross, 'الصافي', p.net, 'الهدف الوزني', p.targetWeight, 'المحقق', p.actualWeight, 'الانحراف', p.deviation]);
+      rows.push(['المجمع', name, 'الإجمالي المدخل', p.gross, 'الإجمالي المستخدم', p.effectiveGross, 'الصافي', Engine.fromPiastres(p.paidNetPiastres), 'الهدف الوزني', p.targetWeight, 'المحقق', p.actualWeight, 'الانحراف', p.deviation]);
     });
     var byId = resultIndex();
     var example = state.people.find(function (p) { var r = byId.get(p.id); return r && r.netPiastres > 0; });
@@ -1712,7 +1793,11 @@ var App = (function () {
   function specialCasePeople() { return state.people.filter(isSpecial); }
 
   function csvBlob(rows) {
-    var csv = rows.map(function (r) { return r.map(function (v) { return '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"'; }).join(','); }).join('\r\n');
+    function safe(v) {
+      var text = String(v == null ? '' : v);
+      return typeof v === 'string' && /^[=+\-@\t\r]/.test(text) ? "'" + text : text;
+    }
+    var csv = rows.map(function (r) { return r.map(function (v) { return '"' + safe(v).replace(/"/g, '""') + '"'; }).join(','); }).join('\r\n');
     return new Blob([String.fromCharCode(0xFEFF) + csv], { type: 'text/csv;charset=utf-8' });
   }
 
@@ -1720,6 +1805,10 @@ var App = (function () {
 
   function exportReport() {
     if (!state.result || !state.result.ok) { showToast('لا يمكن التصدير قبل نجاح الحساب'); return; }
+    if (!window.XLSX && !window.__sheetJsLoadFailed) {
+      loadExcelEngine().then(exportReport, exportReport);
+      return;
+    }
     var fullRows = detailRows(state.people);
     if (!window.XLSX) {
       downloadBlob(csvBlob(fullRows), reportBaseName() + '.csv');
@@ -1791,7 +1880,7 @@ var App = (function () {
   }
 
   function buildExport() {
-    var nodes = [screenHead('الخطوة 6', 'التصدير', 'ملف Excel قابل للمراجعة بكامل العدد، أو احفظ المشروع لتكمله لاحقًا.')];
+    var nodes = [screenHead('الخطوة 6', 'التصدير', 'ملف Excel قابل للمراجعة بكامل العدد، أو احفظ المشروع لتكمله لاحقًا.', Art.seal(conservationCheck().ok))];
     var ok = state.result && state.result.ok;
     if (!ok) nodes.push(engineErrorNotice());
     var grid = el('div', 'export-grid');
@@ -1965,7 +2054,41 @@ var App = (function () {
     restoreFocus(snap.focus);
   }
 
+  function syncNode(oldNode, newNode) {
+    if (oldNode.nodeType !== newNode.nodeType || oldNode.nodeName !== newNode.nodeName) { oldNode.replaceWith(newNode); return; }
+    if (oldNode.nodeType === 3) { if (oldNode.data !== newNode.data) oldNode.data = newNode.data; return; }
+    Array.from(newNode.attributes).forEach(function (a) { if (oldNode.getAttribute(a.name) !== a.value) oldNode.setAttribute(a.name, a.value); });
+    Array.from(oldNode.attributes).forEach(function (a) { if (!newNode.hasAttribute(a.name)) oldNode.removeAttribute(a.name); });
+    var before = Array.from(oldNode.childNodes), after = Array.from(newNode.childNodes);
+    if (before.length !== after.length) { oldNode.replaceChildren.apply(oldNode, after); return; }
+    before.forEach(function (child, i) { syncNode(child, after[i]); });
+  }
+
+  function replaceAround(oldRoot, newRoot, oldLive, newLive) {
+    while (oldLive !== oldRoot) {
+      var parent = oldLive.parentNode, source = newLive.parentNode;
+      Array.from(parent.childNodes).forEach(function (n) { if (n !== oldLive) parent.removeChild(n); });
+      while (source.firstChild !== newLive) parent.insertBefore(source.firstChild, oldLive);
+      while (newLive.nextSibling) parent.appendChild(newLive.nextSibling);
+      oldLive = parent;
+      newLive = source;
+    }
+  }
+
+  function mountView(validation) {
+    var stage = el('div', 'stage');
+    var main = el('main', 'page');
+    main.id = 'main';
+    var screen = el('div', 'screen'), bar = el('div', 'action-bar');
+    main.appendChild(screen);
+    stage.appendChild(main);
+    stage.appendChild(bar);
+    view = { rail: buildRail(validation), main: main, screen: screen, bar: bar };
+    container.replaceChildren(el('div', 'shell', [view.rail, stage]));
+  }
+
   function render() {
+    clearTimeout(renderTimer);
     closeOpenDropdown();
     var validation = computeValidation();
     if (!canVisit(state.screen, validation)) state.screen = state.people.length && state.headers.length ? 1 : 0;
@@ -1974,21 +2097,25 @@ var App = (function () {
     var snap = screenChanged ? null : capturePageState();
     var builders = [buildUpload, buildMapping, buildAmounts, buildAllocation, buildDashboard, buildExport];
     var spec = builders[state.screen](validation);
-    var frag = document.createDocumentFragment();
-    var shell = el('div', 'shell');
-    shell.appendChild(buildRail(validation));
-    var stage = el('div', 'stage');
-    var main = el('main', 'page');
-    main.id = 'main';
-    var screen = el('div', 'screen' + (screenChanged ? ' screen-enter is-entering' : ''));
+    if (!view) mountView(validation);
+    else syncNode(view.rail, buildRail(validation));
+    var screen = el('div', 'screen' + (screenChanged && lastScreen !== -1 ? ' screen-enter' : ''));
     spec.nodes.forEach(function (n) { if (n) screen.appendChild(n); });
-    main.appendChild(screen);
-    stage.appendChild(main);
-    stage.appendChild(buildActionBar(spec));
-    shell.appendChild(stage);
-    frag.appendChild(shell);
-    container.innerHTML = '';
-    container.appendChild(frag);
+    var active = document.activeElement;
+    var live = !screenChanged && active && active.hasAttribute('data-live') && view.screen.contains(active) ? active : null;
+    var twin = live ? screen.querySelector('#' + live.id) : null;
+    if (twin) {
+      view.screen.className = 'screen';
+      replaceAround(view.screen, screen, live, twin);
+      snap.focus = null;
+    } else {
+      view.screen.replaceWith(screen);
+      view.screen = screen;
+    }
+    var bar = buildActionBar(spec);
+    view.bar.replaceWith(bar);
+    view.bar = bar;
+    var main = view.main;
     if (screenChanged) {
       window.scrollTo(0, 0);
       if (lastScreen !== -1) { var h = main.querySelector('h1'); if (h) { h.tabIndex = -1; try { h.focus({ preventScroll: true }); } catch (e) {} } }
@@ -2032,9 +2159,20 @@ var App = (function () {
     } catch (e) { restored = false; }
     recompute();
     document.addEventListener('keydown', onGlobalKeydown);
-    window.addEventListener('beforeunload', function () { try { if (state.people.length) localStorage.setItem(SESSION_KEY, JSON.stringify(serializeState())); } catch (e) {} });
+    document.addEventListener('pointerdown', function () { pointerDown = true; }, true);
+    ['pointerup', 'pointercancel', 'dragend', 'drop'].forEach(function (type) { window.addEventListener(type, function () { pointerDown = false; }, true); });
+    window.addEventListener('blur', function () { pointerDown = false; });
+    window.addEventListener('pagehide', function () { try { if (state.people.length) localStorage.setItem(SESSION_KEY, JSON.stringify(serializeState())); } catch (e) {} });
     render();
     if (restored) showToast('تمت استعادة جلستك السابقة');
+    setTimeout(function () {
+      whenIdle(function () {
+        var link = document.createElement('link');
+        link.rel = 'prefetch';
+        link.href = 'vendor/xlsx.full.min.js';
+        document.head.appendChild(link);
+      });
+    }, 2500);
   }
 
   function refresh() { if (container && state) render(); }
@@ -2065,6 +2203,15 @@ var App = (function () {
 (function () {
   var params = new URLSearchParams(window.location.search);
   var app = document.getElementById('app');
-  if (params.get('selftest') === '1') { SelfTest.renderInto(app); return; }
-  App.boot(app);
+  if (params.get('selftest') === '1') {
+    var script = document.createElement('script');
+    script.src = 'js/selftest.js';
+    script.onload = function () { SelfTest.renderInto(app); };
+    document.head.appendChild(script);
+    return;
+  }
+  var fonts = document.fonts && document.fonts.load ? Promise.all(['700 30px Amiri', '400 15px "IBM Plex Sans Arabic"', '600 15px "IBM Plex Sans Arabic"'].map(function (f) { return document.fonts.load(f, 'ميزان'); })) : Promise.resolve();
+  var limit = new Promise(function (resolve) { setTimeout(resolve, 450); });
+  function start() { App.boot(app); }
+  Promise.race([fonts, limit]).then(start, start);
 })();

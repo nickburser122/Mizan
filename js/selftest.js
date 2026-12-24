@@ -260,6 +260,33 @@ var SelfTest = (function () {
       record('T19 — الإجماليات الرسمية لا تتأثر بالفلاتر', identical && grepClean && narrowed, 'التصدير متطابق=' + identical + '، مسار التصدير نظيف=' + grepClean + '، العرض (' + viewBefore + ' ← ' + viewAfter + ')، إعادة الحساب=' + count);
     })();
 
+    (function () {
+      var people = [], names = Object.keys(DEFAULT_TIERS);
+      for (var i = 0; i < 120; i++) people.push(makePerson(i, 'شخص ' + i, names[i % names.length], i < 70 ? { pinnedPool: A } : null));
+      var res = Engine.runPipeline(st(people, defaultPools()));
+      var gap = res.ok ? Math.abs(res.poolResults[B].deviation - res.poolResults[C].deviation) : 1;
+      record('T20 — التثبيت الزائد لا يظلم بقية المجمعات', res.ok && gap < 0.01, 'الفرق بين المجمعين الحرين=' + (gap * 100).toFixed(3) + '%');
+    })();
+
+    (function () {
+      var rng = mulberry32(31), names = Object.keys(DEFAULT_TIERS), refused = 0;
+      for (var s = 0; s < 200; s++) {
+        var people = [], n = 3 + Math.floor(rng() * 6);
+        for (var i = 0; i < n; i++) people.push(makePerson(i, 'شخص ' + i, names[Math.floor(rng() * names.length)]));
+        if (!Engine.runPipeline(st(people, pools3(1000 + rng() * 90000, 1000 + rng() * 90000, 1000 + rng() * 90000))).ok) refused++;
+      }
+      record('T21 — لا يُترك مجمع فارغًا مع وجود من يملؤه', refused === 0, 'حالات مرفوضة=' + refused + ' من 200');
+    })();
+
+    (function () {
+      var rng = mulberry32(77), names = Object.keys(DEFAULT_TIERS), people = [];
+      for (var i = 0; i < 400; i++) people.push(makePerson(i, 'شخص ' + i, names[Math.floor(rng() * names.length)], { daysWorked: 12 + Math.floor(rng() * 19) }));
+      var forward = byIdOf(Engine.runPipeline(st(people, defaultPools())));
+      var reversed = byIdOf(Engine.runPipeline(st(people.slice().reverse(), defaultPools())));
+      var same = people.every(function (p) { return forward[p.id].netPiastres === reversed[p.id].netPiastres; });
+      record('T22 — ترتيب صفوف الملف لا يغيّر نصيب أحد', same, same ? 'متطابق لكل الأشخاص' : 'اختلاف!');
+    })();
+
     return results;
   }
 
